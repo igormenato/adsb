@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/igormenato/adsb/compare/v0.6.6...v0.7.0) - 2026-11-30
+
+### Other
+
+- drop in-process RTL-SDR and rs1090 ([#152](https://github.com/igormenato/adsb/pull/152))
+- *(sim)* move simulated aircraft to Buenos Aires ([#150](https://github.com/igormenato/adsb/pull/150))
+
 ### Removed
 
 - In-process RTL-SDR / rs1090 radio. CubeDesign 2026 is over; readsb is the live decoder.
