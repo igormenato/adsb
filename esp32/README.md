@@ -46,17 +46,17 @@ On the USB Serial Monitor, send one word and a newline.
 | Word | Pi action |
 | --- | --- |
 | `ping` | Reply `ok` with health |
-| `pause` | Stop CSV rows and `TRCK` frames. The radio stays open. Replies still go out. Pauses live or simulation |
-| `resume` | Return to live radio/hex. Leaves simulation. Resume from pause-during-sim also returns to live |
+| `pause` | Stop CSV rows and `TRCK` frames. Replies still go out. Pauses live or simulation |
+| `resume` | Return to live JSON. Leaves simulation |
 | `restart` | Reply, drain the UART, then exit 1 so systemd starts trck again (live) |
-| `simulation` | Stop forwarding radio positions. Loop a scenario through the decoder onto UART/CSV. Radio stays open |
+| `simulation` | Stop forwarding live JSON. Health is `sim` until `RESUME` |
 | `reboot` | `systemctl reboot` if `trck` was started with `--allow-power-commands` |
 | `shutdown` | `systemctl poweroff` with the same flag |
 | `stats` | ESP32 only: print `frames`, `crc_fail`, `resync`, `qdrop`. No UART command |
 
 Those USB words (except `stats`) go to the Pi as the uppercase line plus `\r\n`. There is no periodic send.
 
-Without `--allow-power-commands`, reboot and shutdown are ignored and the reply status is `disabled`. Pause, resume, restart, and simulation do not need the flag. `sudo trck install-service` installs a root systemd unit with `--allow-power-commands` (`Restart=always`, `StartLimitIntervalSec=0`) so reboot, shutdown, `trck update`, and UART restart work without ssh. While paused, new positions are discarded at the UART/CSV entry and health is `paused` (paused wins over sim). Resume does not flood the wire. A second `SIMULATION` while already running is `ok` and a no-op. While paused during sim, `SIMULATION` unpauses and continues.
+Without `--allow-power-commands`, reboot and shutdown are ignored and the reply status is `disabled`. Pause, resume, restart, and simulation do not need the flag. `sudo trck install-service` installs a root systemd unit with `--allow-power-commands` (`Restart=always`, `StartLimitIntervalSec=0`) so reboot, shutdown, `trck update`, and UART restart work without ssh. While paused, new positions are discarded at the UART/CSV entry and health is `paused` (paused wins over sim). Resume does not flood the wire. A second `SIMULATION` while already running is `ok` and a no-op.
 
 The RF firmware (ESP32 TX GPIO 10 to Pi RX GPIO 15) sends the same commands as uppercase ASCII lines. `trck` accepts those next to `TCMD` on the same RX stream. Pi TX still writes binary `TRCK` frames and binary `TACK` replies.
 
@@ -92,7 +92,7 @@ On the Pi, send the three known frames every second:
 ./trck --check
 ```
 
-`--uart` defaults to `/dev/serial0`. `--baud` defaults to 115200. `trck replay FILE` and `trck stress` write the same frame layout.
+`--uart` defaults to `/dev/serial0`. `--baud` defaults to 115200.
 
 On the Serial Monitor, after the banner, the same three lines each second (CRC-fail and resync stay 0 on a clean link):
 

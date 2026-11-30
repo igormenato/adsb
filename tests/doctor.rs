@@ -35,6 +35,7 @@ fn doctor_and_check_together_are_an_error() {
     assert!(!status.success(), "{status}");
     assert!(buf.lock().expect("lock").is_empty());
 }
+
 #[test]
 fn doctor_prints_one_line_per_check_and_does_not_send_frames() {
     let dir = std::env::temp_dir().join(format!("trck-doctor-{}", std::process::id()));
@@ -43,7 +44,7 @@ fn doctor_prints_one_line_per_check_and_does_not_send_frames() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
     assert!(
-        lines.len() >= 6,
+        lines.len() >= 4,
         "expected one line per check, got {lines:?}"
     );
     for line in &lines {
@@ -54,14 +55,7 @@ fn doctor_prints_one_line_per_check_and_does_not_send_frames() {
         .iter()
         .filter_map(|line| line.split_whitespace().nth(1))
         .collect();
-    for name in [
-        "rtlsdr:",
-        "uart:",
-        "uart-console:",
-        "csv:",
-        "usb:",
-        "clock:",
-    ] {
+    for name in ["uart:", "uart-console:", "csv:", "clock:"] {
         assert!(names.contains(&name), "{stdout}");
     }
     assert!(

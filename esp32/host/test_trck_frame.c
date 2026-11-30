@@ -1,6 +1,5 @@
 #include <assert.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "../trck_uart/trck_uart.ino"
@@ -23,21 +22,6 @@ static const uint8_t kCheck2[] = {
     0xaa, 0x98,
 };
 
-static uint8_t *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    assert(f != NULL);
-    assert(fseek(f, 0, SEEK_END) == 0);
-    long n = ftell(f);
-    assert(n >= 0);
-    assert(fseek(f, 0, SEEK_SET) == 0);
-    uint8_t *buf = malloc((size_t)n);
-    assert(buf != NULL);
-    assert(fread(buf, 1, (size_t)n, f) == (size_t)n);
-    fclose(f);
-    *len = (size_t)n;
-    return buf;
-}
-
 static size_t feed_bytes(TrckScan *scan, const uint8_t *bytes, size_t len, TrckFix *got, size_t cap) {
     size_t n = 0;
     for (size_t i = 0; i < len; i++) {
@@ -50,8 +34,7 @@ static size_t feed_bytes(TrckScan *scan, const uint8_t *bytes, size_t len, TrckF
     return n;
 }
 
-int main(int argc, char **argv) {
-    assert(argc == 2);
+int main(void) {
     assert(trck_crc16((const uint8_t *)"123456789", 9) == 0x29B1);
 
     TrckFix published;
@@ -86,40 +69,24 @@ int main(int argc, char **argv) {
     TrckFix dropped;
     assert(!trck_unpack(bad, TRCK_FRAME_LEN, &dropped));
 
-    size_t raw_len = 0;
-    uint8_t *raw = read_file(argv[1], &raw_len);
-    assert(raw_len % TRCK_FRAME_LEN == 0);
-    size_t nframes = raw_len / TRCK_FRAME_LEN;
-    assert(nframes == 20);
+    uint8_t stream[TRCK_FRAME_LEN * 3];
+    memcpy(stream, kPublished, TRCK_FRAME_LEN);
+    memcpy(stream + TRCK_FRAME_LEN, kCheck0, TRCK_FRAME_LEN);
+    memcpy(stream + TRCK_FRAME_LEN * 2, kCheck2, TRCK_FRAME_LEN);
 
     TrckScan scan;
     trck_scan_init(&scan);
     TrckFix got[32];
-    assert(feed_bytes(&scan, raw, raw_len, got, 32) == nframes);
+    assert(feed_bytes(&scan, stream, sizeof stream, got, 32) == 3);
     assert(scan.crc_fail == 0);
     assert(scan.resync == 0);
-    assert(got[0].icao == 0x406B90u);
-    assert(memcmp(got[0].callsign, "EZY85MH ", TRCK_CALLSIGN_LEN) == 0);
-    assert(got[0].emergency == 0);
-    size_t test123 = 0;
-    size_t empty_cs = 0;
-    for (size_t i = 0; i < nframes; i++) {
-        if (got[i].icao == 0x40058Bu) {
-            test123++;
-            assert(got[i].emergency == 1);
-        }
-        if (got[i].icao == 0x4D224Fu) {
-            empty_cs++;
-            assert(memcmp(got[i].callsign, "        ", TRCK_CALLSIGN_LEN) == 0);
-            assert(got[i].gs_kt == TRCK_SPEED_UNKNOWN);
-            assert(got[i].track_deg == TRCK_TRACK_UNKNOWN);
-        }
-    }
-    assert(test123 >= 2);
-    assert(empty_cs >= 2);
-    for (size_t i = 0; i < nframes; i++) {
+    assert(got[0].icao == 0x40621Du);
+    assert(got[1].icao == 0x400ABCu);
+    assert(got[2].icao == 0x4CA123u);
+    assert(got[2].emergency == 1);
+    for (size_t i = 0; i < 3; i++) {
         TrckFix fix;
-        assert(trck_unpack(raw + i * TRCK_FRAME_LEN, TRCK_FRAME_LEN, &fix));
+        assert(trck_unpack(stream + i * TRCK_FRAME_LEN, TRCK_FRAME_LEN, &fix));
         assert(fix.icao == got[i].icao);
     }
 
@@ -141,8 +108,6 @@ int main(int argc, char **argv) {
     assert(n == 1);
     assert(got[0].icao == 0x4CA123u);
     assert(scan.crc_fail >= 1);
-
-    free(raw);
 
     static const struct {
         uint8_t cmd;

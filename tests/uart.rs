@@ -5,23 +5,17 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use nix::unistd::read;
-use trck::modes::{EVEN, ODD, STATUS, hex14};
-use trck::{ACK_LEN, Cmd, EmergencyKind, FRAME_LEN, Fix, Health, pack_cmd, unpack_frame};
+use trck::{ACK_LEN, Cmd, FRAME_LEN, Fix, Health, pack_cmd, unpack_frame};
 
 #[test]
-fn avr_hex_writes_a_pty_frame() {
+fn json_stdin_writes_a_pty_frame() {
     let mut pty = Pty::open();
     let mut sender = spawn_hex_stdin(&pty.path());
     let mut stdin = sender.0.stdin.take().expect("stdin");
-    writeln!(stdin, "*{};", hex14(&STATUS)).expect("status");
-    writeln!(stdin, "*{};", hex14(&EVEN)).expect("even");
-    writeln!(stdin, "@000000000000{};", hex14(&ODD)).expect("odd");
+    writeln!(stdin, "{PUBLISHED_LINE}").expect("line");
     stdin.flush().expect("flush");
     let frames = wait_frames(&mut pty.master, 1, Duration::from_secs(2));
-    let expect = decoded_7700_aircraft();
-    assert_eq!(frame_aircraft(&frames[0]), expect);
-    assert_eq!(expect.icao.to_u24(), ICAO_40058B);
-    assert_eq!(expect.emergency, Some(EmergencyKind::General));
+    assert_eq!(frames[0], PUBLISHED);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
@@ -31,9 +25,9 @@ fn a_tty_writes_a_decoded_frame() {
     let mut pty = Pty::open();
     let mut sender = spawn_uart(port, &pty.path());
     let (mut sock, _) = listener.accept().expect("accept");
-    write_pair(&mut sock);
+    write_line(&mut sock);
     let frames = wait_frames(&mut pty.master, 1, Duration::from_secs(2));
-    assert_eq!(frame_aircraft(&frames[0]), decoded_aircraft());
+    assert_eq!(frames[0], PUBLISHED);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
@@ -44,20 +38,18 @@ fn queued_tty_frames_survive_reconnect() {
     let mut sender = spawn_uart(port, &pty.path());
     {
         let (mut sock, _) = listener.accept().expect("accept");
-        write_pair(&mut sock);
+        write_line(&mut sock);
     }
     let (mut sock, _) = listener.accept().expect("accept");
-    write_pair(&mut sock);
+    writeln!(sock, "{SECOND_LINE}").expect("second");
     let frames = wait_frames(&mut pty.master, 2, Duration::from_secs(5));
-    let expect = decoded_aircraft();
-    assert_eq!(frame_aircraft(&frames[0]), expect);
-    assert_eq!(frame_aircraft(&frames[1]), expect);
+    assert_eq!(frames[0], PUBLISHED);
+    assert_eq!(frames[1], SECOND);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
 #[test]
-fn a_full_tty_drops_ordinary_hex_and_keeps_7700() {
-    assert_eq!(ordinary_aircraft().icao.to_u24(), ICAO_4D224F);
+fn a_full_tty_drops_ordinary_json_and_keeps_7700() {
     let (listener, port) = listen();
     let mut pty = Pty::open();
     let mut sender = spawn_uart(port, &pty.path());
@@ -65,80 +57,61 @@ fn a_full_tty_drops_ordinary_hex_and_keeps_7700() {
     fill_until_blocked(&pty.slave);
     sock.set_nodelay(true).expect("nodelay");
     let mut body = String::new();
-    for _ in 0..=QUEUE {
-        body.push_str(ORDINARY_A);
-        body.push('\n');
-        body.push_str(ORDINARY_B);
+    for icao in 0..=QUEUE as u32 {
+        body.push_str(&format!(
+            r#"{{"now":1700000000,"hex":"{icao:06x}","lat":1,"lon":2}}"#
+        ));
         body.push('\n');
     }
-    body.push_str(&hex14(&STATUS));
-    body.push('\n');
-    body.push_str(&hex14(&EVEN));
-    body.push('\n');
-    body.push_str(&hex14(&ODD));
+    body.push_str(EMERGENCY_LINE);
     body.push('\n');
     sock.write_all(body.as_bytes()).expect("lines");
+    let kept = pack_frame_line(EMERGENCY_LINE);
     let frames = wait_frames_until(&mut pty.master, Duration::from_secs(5), |frames| {
-        frames.iter().any(|frame| frame_is_general(frame))
+        frames.last() == Some(&kept)
     });
     let icaos: Vec<u32> = frames.iter().map(|frame| frame_icao(frame)).collect();
-    let ordinary = icaos
-        .iter()
-        .copied()
-        .filter(|icao| *icao == ICAO_4D224F)
-        .count();
-    assert!(ordinary > 0, "{icaos:?}");
-    assert!(ordinary < QUEUE + 1, "{icaos:?}");
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame_icao(frame) == ICAO_40058B && frame_is_general(frame)),
-        "{icaos:?}"
-    );
+    assert!(!icaos.contains(&1), "{icaos:?}");
+    assert_eq!(frames.last().copied(), Some(kept));
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
+fn pack_frame_line(line: &str) -> [u8; FRAME_LEN] {
+    trck::pack_frame(&trck::fix_from_json_line(line.as_bytes()).expect("line"))
+}
+
 #[test]
-fn a_full_tty_of_emergencies_drops_ordinary() {
-    assert_eq!(ordinary_aircraft().icao.to_u24(), ICAO_4D224F);
+fn a_full_tty_of_emergencies_drops_ordinary_json() {
     let (listener, port) = listen();
     let mut pty = Pty::open();
     let mut sender = spawn_uart(port, &pty.path());
     let (mut sock, _) = listener.accept().expect("accept");
     fill_until_blocked(&pty.slave);
     sock.set_nodelay(true).expect("nodelay");
-    let even = hex14(&EVEN);
-    let odd = hex14(&ODD);
     let mut body = String::new();
-    body.push_str(&hex14(&STATUS));
-    body.push('\n');
-    for _ in 0..=QUEUE {
-        body.push_str(&even);
-        body.push('\n');
-        body.push_str(&odd);
+    for icao in 1..=QUEUE as u32 {
+        body.push_str(&format!(
+            r#"{{"now":1700000000,"hex":"{icao:06x}","lat":1,"lon":2,"squawk":"7700"}}"#
+        ));
         body.push('\n');
     }
-    body.push_str(ORDINARY_A);
+    let ordinary = r#"{"now":1700000000,"hex":"00aaaa","lat":1,"lon":2}"#;
+    let later = r#"{"now":1700000000,"hex":"00e001","lat":1,"lon":2,"squawk":"7700"}"#;
+    body.push_str(ordinary);
     body.push('\n');
-    body.push_str(ORDINARY_B);
+    body.push_str(later);
     body.push('\n');
     sock.write_all(body.as_bytes()).expect("lines");
+    let kept = pack_frame_line(later);
     let frames = wait_frames_until(&mut pty.master, Duration::from_secs(5), |frames| {
-        frames.len() >= QUEUE
-            && frames
-                .iter()
-                .any(|frame| frame_icao(frame) == ICAO_40058B && frame_is_general(frame))
+        frames.last() == Some(&kept)
     });
     let icaos: Vec<u32> = frames.iter().map(|frame| frame_icao(frame)).collect();
-    assert!(!icaos.contains(&ICAO_4D224F), "{icaos:?}");
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame_icao(frame) == ICAO_40058B && frame_is_general(frame)),
-        "{icaos:?}"
-    );
+    assert!(!icaos.contains(&0x00aaaa), "{icaos:?}");
+    assert_eq!(frames.last().copied(), Some(kept));
     assert!(sender.0.try_wait().unwrap().is_none());
 }
+
 #[test]
 fn csv_is_written_while_the_tty_is_full() {
     let table = table_arg();
@@ -148,11 +121,11 @@ fn csv_is_written_while_the_tty_is_full() {
     let (mut sock, _) = listener.accept().expect("accept");
     fill_until_blocked(&pty.slave);
     let before = now_secs();
-    write_pair(&mut sock);
+    write_line(&mut sock);
     let rows = wait_csv_rows(&table, 1, Duration::from_secs(2));
     let after = now_secs() + 1;
     let expect = Fix {
-        aircraft: decoded_aircraft(),
+        aircraft: published_aircraft(),
     };
     assert_csv_row(&rows[0], &expect, before, after);
     assert!(sender.0.try_wait().unwrap().is_none());
@@ -302,8 +275,6 @@ fn uart_hangup_reopens_and_acks() {
     let _ = std::fs::remove_file(&link);
 }
 
-const SIM_ICAOS: [u32; 4] = [0xA1C001, 0xA1C002, 0xA1C003, 0xA1C004];
-
 fn collect_trck(raw: &[u8]) -> Vec<[u8; FRAME_LEN]> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -351,16 +322,12 @@ fn read_some(master: &mut serialport::TTYPort, timeout: Duration) -> Vec<u8> {
     }
 }
 
-fn is_sim_icao(icao: u32) -> bool {
-    SIM_ICAOS.contains(&icao)
-}
-
 #[test]
-fn simulation_acks_then_pause_and_resume_to_live() {
+fn simulation_acks_and_drops_live_until_resume() {
     let (listener, port) = listen();
     let mut pty = Pty::open();
     let mut sender = spawn_uart(port, &pty.path());
-    let (_sock, _) = listener.accept().expect("accept");
+    let (mut sock, _) = listener.accept().expect("accept");
     pty.master.write_all(b"SIMULATION\n").expect("sim");
     pty.master.flush().expect("flush");
     let tacks = wait_tacks(&mut pty.master, 1, Duration::from_secs(3));
@@ -368,40 +335,18 @@ fn simulation_acks_then_pause_and_resume_to_live() {
     assert_eq!(tacks[0][5], 0);
     assert_eq!(tacks[0][6], Health::Sim as u8);
 
-    let started = Instant::now();
-    let mut raw = Vec::new();
-    let mut frames;
-    loop {
-        raw.extend(read_some(&mut pty.master, Duration::from_millis(200)));
-        frames = collect_trck(&raw);
-        if frames.iter().any(|f| is_sim_icao(frame_icao(f))) {
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(5) {
-            panic!("no sim TRCK, {} bytes", raw.len());
-        }
-    }
-    let icaos: Vec<u32> = frames.iter().map(|f| frame_icao(f)).collect();
-    assert!(icaos.iter().any(|icao| is_sim_icao(*icao)), "{icaos:06x?}");
-
-    pty.master.write_all(b"PAUSE\n").expect("pause");
-    pty.master.flush().expect("flush");
-    let tacks = wait_tacks(&mut pty.master, 1, Duration::from_secs(3));
-    assert_eq!(tacks[0][4], Cmd::Pause as u8);
-    assert_eq!(tacks[0][6], Health::Paused as u8);
-    let _ = read_some(&mut pty.master, Duration::from_millis(200));
+    write_line(&mut sock);
     let later = collect_trck(&read_some(&mut pty.master, Duration::from_secs(1)));
-    assert!(later.is_empty(), "frames after pause: {later:?}");
+    assert!(later.is_empty(), "live frames during sim: {later:?}");
 
     pty.master.write_all(b"RESUME\n").expect("resume");
     pty.master.flush().expect("flush");
     let tacks = wait_tacks(&mut pty.master, 1, Duration::from_secs(3));
     assert_eq!(tacks[0][4], Cmd::Resume as u8);
     assert_eq!(tacks[0][6], Health::Ok as u8);
-    let after = collect_trck(&read_some(&mut pty.master, Duration::from_secs(1)));
-    assert!(
-        after.iter().all(|f| !is_sim_icao(frame_icao(f))),
-        "{after:?}"
-    );
+
+    writeln!(sock, "{SECOND_LINE}").expect("after resume");
+    let frames = wait_frames(&mut pty.master, 1, Duration::from_secs(3));
+    assert_eq!(frames[0], SECOND);
     assert!(sender.0.try_wait().unwrap().is_none());
 }

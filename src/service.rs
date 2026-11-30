@@ -28,16 +28,14 @@ pub fn run(hex: Option<&str>) -> ExitCode {
     }
 }
 
+const DEFAULT_HEX: &str = "127.0.0.1:30005";
+
 fn unit_text(hex: Option<&str>) -> String {
     let Some(addr) = hex else {
         return UNIT.to_string();
     };
     UNIT.replace(
-        "After=local-fs.target\n",
-        "After=local-fs.target\nAfter=readsb.service\nWants=readsb.service\n",
-    )
-    .replace(
-        "ExecStart=/usr/local/bin/trck --allow-power-commands\n",
+        &format!("ExecStart=/usr/local/bin/trck --allow-power-commands --hex {DEFAULT_HEX}\n"),
         &format!("ExecStart=/usr/local/bin/trck --allow-power-commands --hex {addr}\n"),
     )
 }
@@ -135,14 +133,16 @@ mod tests {
 
     #[test]
     fn hex_unit_starts_trck_on_readsb_feed() {
-        let text = unit_text(Some("127.0.0.1:30002"));
+        let text = unit_text(Some("127.0.0.1:30047"));
         assert!(text.contains(
-            "ExecStart=/usr/local/bin/trck --allow-power-commands --hex 127.0.0.1:30002"
+            "ExecStart=/usr/local/bin/trck --allow-power-commands --hex 127.0.0.1:30047"
         ));
         assert!(text.contains("After=readsb.service"));
         assert!(text.contains("Wants=readsb.service"));
         assert!(text.contains("After=local-fs.target"));
-        assert!(!text.contains("ExecStart=/usr/local/bin/trck --allow-power-commands\n"));
+        assert!(!text.contains(&format!(
+            "ExecStart=/usr/local/bin/trck --allow-power-commands --hex {DEFAULT_HEX}\n"
+        )));
     }
 
     #[test]
@@ -152,7 +152,11 @@ mod tests {
         assert!(UNIT.contains("RestartSec=1"));
         assert!(UNIT.contains("StartLimitIntervalSec=0"));
         assert!(UNIT.contains("WantedBy=multi-user.target"));
-        assert!(UNIT.contains("ExecStart=/usr/local/bin/trck --allow-power-commands"));
+        assert!(UNIT.contains(
+            "ExecStart=/usr/local/bin/trck --allow-power-commands --hex 127.0.0.1:30005"
+        ));
+        assert!(UNIT.contains("After=readsb.service"));
+        assert!(UNIT.contains("Wants=readsb.service"));
         assert!(UNIT.contains("ProtectHome=yes"));
         assert!(UNIT.contains("PrivateTmp=yes"));
         assert!(!UNIT.contains("User="));

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -16,7 +16,7 @@ use serialport::{DataBits, FlowControl, Parity, StopBits, TTYPort};
 
 use trck::{
     ACK_LEN, AfterReply, Cmd, CmdFeed, CmdScan, CmdStatus, EmergencyKind, FRAME_LEN, Fix, PowerOp,
-    Queue, Replay, ReplayLine, Table, Tracker, check_positions, decide, pack_reply,
+    Queue, Table, check_positions, decide, pack_reply,
 };
 
 use super::sys;
@@ -52,19 +52,11 @@ struct PendingReply {
 pub(crate) struct Shared {
     queue: Mutex<Queue>,
     pub(crate) ready: Condvar,
-    sim_wake: Condvar,
     pub(crate) table: Mutex<Option<Table>>,
-    frames_written: AtomicUsize,
     pending_reply: Mutex<VecDeque<PendingReply>>,
     allow_power: bool,
     paused: AtomicBool,
     simulating: AtomicBool,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Source {
-    Live,
-    Sim,
 }
 
 impl Shared {
@@ -72,9 +64,7 @@ impl Shared {
         Arc::new(Self {
             queue: Mutex::new(Queue::new(QUEUE_CAP)),
             ready: Condvar::new(),
-            sim_wake: Condvar::new(),
             table: Mutex::new(table),
-            frames_written: AtomicUsize::new(0),
             pending_reply: Mutex::new(VecDeque::new()),
             allow_power,
             paused: AtomicBool::new(false),
@@ -87,15 +77,12 @@ impl Shared {
     }
 
     pub(crate) fn push(&self, fix: Fix) -> Option<Fix> {
-        self.push_at(fix, SystemTime::now(), Source::Live)
+        self.push_at(fix, SystemTime::now())
     }
 
-    fn push_at(&self, fix: Fix, now: SystemTime, source: Source) -> Option<Fix> {
+    fn push_at(&self, fix: Fix, now: SystemTime) -> Option<Fix> {
         let mut q = self.lock();
-        let from_sim = matches!(source, Source::Sim);
-        if self.paused.load(Ordering::Relaxed)
-            || self.simulating.load(Ordering::Relaxed) != from_sim
-        {
+        if self.paused.load(Ordering::Relaxed) || self.simulating.load(Ordering::Relaxed) {
             return None;
         }
         self.append_row_at(&fix, now);
@@ -122,7 +109,6 @@ impl Shared {
         }
         drop(q);
         self.ready.notify_one();
-        self.sim_wake.notify_one();
     }
 
     fn handle_cmd(&self, cmd: u8) {
@@ -263,16 +249,8 @@ impl Writer {
         }
     }
 
-    pub(crate) fn frames_written(&self) -> usize {
-        self.shared.frames_written.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn enqueue(&mut self, fix: Fix) {
-        self.enqueue_at(fix, SystemTime::now());
-    }
-
-    pub(crate) fn enqueue_at(&mut self, fix: Fix, now: SystemTime) {
-        if let Some(dropped) = self.shared.push_at(fix, now, Source::Live) {
+        if let Some(dropped) = self.shared.push(fix) {
             log_drop(&dropped);
         }
     }
@@ -317,9 +295,7 @@ impl Writer {
                 Ok(false)
             }
             Ok(wrote) => {
-                if self.shared.lock().advance(wrote) {
-                    self.shared.frames_written.fetch_add(1, Ordering::Relaxed);
-                }
+                self.shared.lock().advance(wrote);
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
@@ -522,76 +498,6 @@ fn poll_cmds(reader: &TTYPort) -> io::Result<()> {
     Ok(())
 }
 
-fn run_sim(shared: Arc<Shared>, stop: Arc<Stop>) {
-    let mut logged = false;
-    while !stop.is_set() {
-        if !shared.is_simulating() {
-            let q = shared.lock();
-            let _ = shared.sim_wake.wait_timeout(q, POLL_SLICE);
-            continue;
-        }
-        let text = super::sim::uart_frames(&mut logged);
-        let mut tracker = Tracker::new();
-        let mut replay = Replay::new(text.as_bytes());
-        let mut prev = None;
-        loop {
-            if stop.is_set() || !shared.is_simulating() {
-                break;
-            }
-            match replay.next_record() {
-                Ok(None) => {
-                    tracker = Tracker::new();
-                    replay = Replay::new(text.as_bytes());
-                    prev = None;
-                }
-                Ok(Some(ReplayLine::Skip | ReplayLine::Malformed)) => {}
-                Ok(Some(ReplayLine::Frame { timestamp, frame })) => {
-                    if let Some(prev_ts) = prev {
-                        sim_sleep(timestamp - prev_ts, &shared, &stop);
-                    }
-                    if stop.is_set() || !shared.is_simulating() {
-                        break;
-                    }
-                    prev = Some(timestamp);
-                    if let Some(fix) = tracker.ingest(timestamp, &frame) {
-                        log_fix(&fix);
-                        if let Some(dropped) = shared.push_at(fix, SystemTime::now(), Source::Sim) {
-                            log_drop(&dropped);
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("sim: {err}");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn sim_sleep(dt: f64, shared: &Shared, stop: &Stop) {
-    if !dt.is_finite() || dt <= 0.0 {
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs_f64(dt);
-    loop {
-        if stop.is_set() {
-            return;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let q = shared.lock();
-        if !shared.is_simulating() {
-            return;
-        }
-        let _ = shared
-            .sim_wake
-            .wait_timeout(q, deadline.saturating_duration_since(now));
-    }
-}
-
 pub(crate) fn open_table(path: &Path) -> Option<Table> {
     match Table::open(path) {
         Ok(table) => Some(table),
@@ -635,11 +541,6 @@ fn open_uart(
         let path = path.to_string();
         thread::spawn(move || read_cmds(reader, shared, stop, path, baud));
     }
-    {
-        let shared = Arc::clone(&shared);
-        let stop = Arc::clone(&stop);
-        thread::spawn(move || run_sim(shared, stop));
-    }
     Ok(Writer {
         sink: Sink::Uart(port),
         uart: Some((path.to_string(), baud)),
@@ -669,64 +570,6 @@ pub(crate) fn open_output(
         });
     }
     open_uart(path, baud, stop, shared)
-}
-
-pub(crate) fn drain_writer(writer: &mut Writer, stop: &Stop) -> Result<(), ChunkError> {
-    loop {
-        writer.write_some()?;
-        if !writer.has_pending() {
-            return Ok(());
-        }
-        if stop.is_set() {
-            return Err(ChunkError::Stopped);
-        }
-        let Some(fd) = writer.uart_fd() else {
-            continue;
-        };
-        let mut poll_fd = PollFd::new(fd, PollFlags::POLLOUT);
-        if let Err(err) = sys::poll(std::slice::from_mut(&mut poll_fd), POLL_SLICE) {
-            return Err(ChunkError::Failed(err));
-        }
-    }
-}
-
-pub(crate) fn run_writer(mut writer: Writer, stop: &Stop, done: Option<&AtomicBool>) -> ExitCode {
-    let mut drain_from = None;
-    loop {
-        if stop.is_set() {
-            eprintln!("stopped");
-            return ExitCode::SUCCESS;
-        }
-        if let Err(err) = writer.write_some() {
-            match err {
-                ChunkError::Stopped | ChunkError::Restart => return write_exit(err),
-                ChunkError::Failed(err) => {
-                    writer.recover_uart(&format!("uart write failed: {err}"))
-                }
-            }
-        }
-        writer.try_reopen_uart();
-        let finished = done.is_some_and(|flag| flag.load(Ordering::Relaxed));
-        if finished && !writer.has_pending() {
-            return ExitCode::SUCCESS;
-        }
-        if finished {
-            let started = drain_from.get_or_insert_with(Instant::now);
-            if started.elapsed() >= Duration::from_secs(2) {
-                return ExitCode::SUCCESS;
-            }
-        }
-        if writer.has_pending() {
-            if let Some(fd) = writer.uart_fd() {
-                let mut poll_fd = PollFd::new(fd, PollFlags::POLLOUT);
-                if let Err(err) = sys::poll(std::slice::from_mut(&mut poll_fd), POLL_SLICE) {
-                    writer.recover_uart(&format!("uart poll: {err}"));
-                }
-            }
-            continue;
-        }
-        writer.wait_idle(POLL_SLICE);
-    }
 }
 
 pub(crate) fn run_check(writer: &mut Writer, stop: &Stop) -> ExitCode {
@@ -1052,12 +895,6 @@ mod tests {
         assert!(!shared.is_paused());
         assert!(shared.push(check_positions()[0]).is_none());
         assert!(!shared.lock().has_pending());
-        assert!(
-            shared
-                .push_at(check_positions()[0], SystemTime::now(), Source::Sim)
-                .is_none()
-        );
-        assert!(shared.lock().has_pending());
 
         shared.handle_cmd(Cmd::Simulation as u8);
         let got = pending(&shared);
@@ -1069,11 +906,7 @@ mod tests {
         assert_eq!(ack_health(&got[2].bytes), Health::Paused as u8);
         assert!(shared.is_paused());
         assert!(shared.is_simulating());
-        assert!(
-            shared
-                .push_at(check_positions()[1], SystemTime::now(), Source::Sim)
-                .is_none()
-        );
+        assert!(shared.push(check_positions()[1]).is_none());
 
         shared.handle_cmd(Cmd::Resume as u8);
         let got = pending(&shared);

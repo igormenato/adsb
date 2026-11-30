@@ -1,4 +1,4 @@
-//! Hex Mode S input from a socket or stdin.
+//! readsb `--net-json-port` lines from a socket or stdin.
 
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -11,11 +11,11 @@ use nix::poll::{PollFd, PollFlags};
 use nix::sys::socket::{setsockopt, sockopt};
 use nix::unistd::isatty;
 
-use trck::{Lines, Tracker, parse_hex_frame};
+use trck::{Lines, fix_from_json_line};
 
 use super::sys;
 use super::writer::{ChunkError, Writer, log_fix, write_exit};
-use super::{POLL_SLICE, Stop, now_unix, sleep_until_stop};
+use super::{POLL_SLICE, Stop, sleep_until_stop};
 
 const CONNECT_SLICE: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,7 +29,6 @@ const MAX_LINE: usize = 8192;
 struct HexLines<R> {
     reader: R,
     buf: Lines,
-    tracker: Tracker,
 }
 
 enum Pull {
@@ -51,6 +50,7 @@ impl<R: Read> HexLines<R> {
         }
     }
 }
+
 #[derive(Debug)]
 enum Pump {
     Stopped,
@@ -79,7 +79,6 @@ pub(crate) fn run_hex_stdin(writer: &mut Writer, stop: &Stop) -> ExitCode {
     let mut lines = HexLines {
         reader: stdin,
         buf: Lines::new(MAX_LINE),
-        tracker: Tracker::new(),
     };
     match pump_hex(&mut lines, writer, stop, "-") {
         Pump::Stopped => write_exit(ChunkError::Stopped),
@@ -294,7 +293,6 @@ fn pump(stream: TcpStream, writer: &mut Writer, stop: &Stop, text: &str) -> Pump
     let mut lines = HexLines {
         reader: stream,
         buf: Lines::new(MAX_LINE),
-        tracker: Tracker::new(),
     };
     pump_hex(&mut lines, writer, stop, text)
 }
@@ -393,12 +391,8 @@ fn pump_hex<R: Read + AsRawFd>(
 }
 
 fn enqueue_hex<R>(lines: &mut HexLines<R>, writer: &mut Writer) {
-    let timestamp = now_unix();
     lines.buf.drain(|line| {
-        let Some(frame) = parse_hex_frame(line) else {
-            return;
-        };
-        let Some(fix) = lines.tracker.ingest(timestamp, &frame) else {
+        let Some(fix) = fix_from_json_line(line) else {
             return;
         };
         log_fix(&fix);

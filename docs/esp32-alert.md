@@ -1,6 +1,6 @@
 # ESP32 satellite telemetry
 
-The Raspberry Pi writes one 34-byte UART frame for each airborne position it decodes. One aircraft per frame. Emergency is one byte. The ESP32 copies those fields into the satellite telemetry. It does not overlay a struct on the UART bytes, forward the raw frame as the radio payload, or decode 1090 MHz ADS-B.
+The Raspberry Pi writes one 34-byte UART frame for each position readsb accepts. One aircraft per frame. Emergency is one byte. The ESP32 copies those fields into the satellite telemetry. It does not overlay a struct on the UART bytes, forward the raw frame as the radio payload, or decode 1090 MHz ADS-B.
 
 `trck --check` writes the same frames as the live sender.
 
@@ -30,9 +30,9 @@ No bytes means the Pi sent nothing. There is no count of 0 and no heartbeat. A q
 | 31 | u8 | emergency |
 | 32 | u16 | CRC over bytes 0..31 |
 
-Callsign is the ADS-B identification (BDS 0,8) last seen for that ICAO. Shorter text is padded with spaces on the right. Longer text is cut to eight. Missing identification is eight spaces. The position is still sent.
+Callsign is readsb `flight`. Shorter text is padded with spaces on the right. Longer text is cut to eight. Missing identification is eight spaces. The position is still sent.
 
-Unknown altitude is the minimum signed 32-bit integer. Unknown ground speed is 65535. Unknown track is 65535. Ground speed and track are the last airborne velocity (BDS 0,9) for that ICAO. Track is whole degrees: `182.88` is `183`. `360` wraps to `0`.
+Unknown altitude is the minimum signed 32-bit integer. Unknown ground speed is 65535. Unknown track is 65535. Ground speed and track are readsb `gs` and `track`. Track is whole degrees: `182.88` is `183`. `360` wraps to `0`.
 
 | Code | Name |
 | --- | --- |
@@ -45,7 +45,7 @@ Unknown altitude is the minimum signed 32-bit integer. Unknown ground speed is 6
 | 6 | downed |
 | 7 | reserved |
 
-Emergency is the ADS-B status (BDS 6,1) last seen for that ICAO. Squawk 7700, 7600, and 7500 become `general`, `nordo`, and `unlawful` when the status is none or reserved. `reserved` with no emergency squawk is 7.
+Emergency is readsb `emergency`, with squawk 7700, 7600, and 7500 becoming `general`, `nordo`, and `unlawful` when the status is none or reserved. `reserved` with no emergency squawk is 7.
 
 One position, callsign `BAW123`, no emergency:
 
