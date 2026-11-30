@@ -30,7 +30,7 @@ fn install_service_needs_root() {
 #[test]
 fn install_service_takes_no_run_args() {
     let out = Command::new(env!("CARGO_BIN_EXE_trck"))
-        .args(["install-service", "--", "--gain", "19.7"])
+        .args(["install-service", "--", "--rtlsdr", "0"])
         .output()
         .expect("install-service args");
     assert!(!out.status.success(), "{out:?}");

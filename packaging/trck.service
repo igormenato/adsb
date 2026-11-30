@@ -1,11 +1,13 @@
 [Unit]
-Description=trck 1090 MHz ADS-B UART sender
+Description=trck readsb JSON UART sender
 After=local-fs.target
+After=readsb.service
+Wants=readsb.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/trck --allow-power-commands
+ExecStart=/usr/local/bin/trck --allow-power-commands --hex 127.0.0.1:30005
 WorkingDirectory=/var/lib/trck
 Restart=always
 RestartSec=1

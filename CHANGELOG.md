@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- In-process RTL-SDR / rs1090 radio. CubeDesign 2026 is over; readsb is the live decoder.
+
+### Changed
+
+- `trck --hex` reads readsb `--net-json-port` JSON. The default path no longer opens an RTL dongle.
+
 ## [0.6.6](https://github.com/igormenato/adsb/compare/v0.6.5...v0.6.6) - 2026-11-25
 
 ### Other

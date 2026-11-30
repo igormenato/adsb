@@ -11,7 +11,7 @@ use nix::sys::socket::{
     AddressFamily, SockFlag, SockType, SockaddrStorage, connect as nix_connect, getsockopt, socket,
     sockopt,
 };
-use nix::unistd::{self, AccessFlags, Gid, getegid, getgroups};
+use nix::unistd::{self, AccessFlags};
 
 pub(super) fn as_fd(fd: &impl AsRawFd) -> BorrowedFd<'_> {
     // SAFETY: `fd` keeps the descriptor open for the lifetime of this borrow.
@@ -77,16 +77,4 @@ pub(super) fn present(path: &Path) -> bool {
 
 pub(super) fn writable(path: &Path) -> bool {
     unistd::access(path, AccessFlags::W_OK).is_ok()
-}
-
-pub(super) fn groups() -> Vec<u32> {
-    let egid = getegid().as_raw();
-    let mut out = match getgroups() {
-        Ok(gids) => gids.into_iter().map(Gid::as_raw).collect(),
-        Err(_) => vec![egid],
-    };
-    if !out.contains(&egid) {
-        out.push(egid);
-    }
-    out
 }

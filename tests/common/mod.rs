@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -15,17 +14,15 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, FlockArg, OFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::{self, read};
-use rs1090::decode::cpr::{Position, distance_nm};
 use serialport::{SerialPort, TTYPort};
-use trck::modes::{EVEN, ODD, STATUS, hex14};
-use trck::{Aircraft, EmergencyKind, FRAME_LEN, Fix, Tracker, parse_hex_frame, unpack_frame};
+use trck::{Aircraft, EmergencyKind, FRAME_LEN, Fix, unpack_frame};
 
 nix::ioctl_none!(tiocnxcl, b'T', 0x0D);
-pub const ORDINARY_A: &str = "8d4d224f58bf07c2d41a9a353d70";
-pub const ORDINARY_B: &str = "8d4d224f58bf003b221b34aa5b8d";
-pub const ICAO_40058B: u32 = 0x40058B;
-pub const ICAO_4D224F: u32 = 0x4D224F;
 pub const QUEUE: usize = 64;
+
+pub const PUBLISHED_LINE: &str = r#"{"now":1700000000.9,"hex":"40621d","flight":"BAW123","lat":52.2572021484375,"lon":3.91937255859375,"alt_baro":38000,"gs":450.2,"track":271.4}"#;
+pub const SECOND_LINE: &str = r#"{"now":1700000000.9,"hex":"400abc","flight":"SIM0001","lat":10.5,"lon":-20.25,"alt_baro":12000,"gs":280,"track":90}"#;
+pub const EMERGENCY_LINE: &str = r#"{"now":1700000000.9,"hex":"40621d","flight":"BAW123","lat":52.2572021484375,"lon":3.91937255859375,"alt_baro":38000,"gs":450.2,"track":271.4,"squawk":"7700"}"#;
 
 pub const PUBLISHED: [u8; FRAME_LEN] = [
     0x54, 0x52, 0x43, 0x4b, 0x1d, 0x62, 0x40, 0x42, 0x41, 0x57, 0x31, 0x32, 0x33, 0x20, 0x20, 0xf5,
@@ -51,21 +48,8 @@ pub const PUBLISHED_GENERAL: [u8; FRAME_LEN] = [
     0x41, 0xff,
 ];
 
-pub fn decoded_aircraft() -> Aircraft {
-    let mut tracker = Tracker::new();
-    assert!(tracker.ingest(1.0, &EVEN).is_none());
-    tracker.ingest(2.0, &ODD).expect("position").aircraft
-}
-
-pub fn ordinary_aircraft() -> Aircraft {
-    let mut tracker = Tracker::new();
-    let first = parse_hex_frame(ORDINARY_A.as_bytes()).expect("ordinary a");
-    let second = parse_hex_frame(ORDINARY_B.as_bytes()).expect("ordinary b");
-    assert!(tracker.ingest(1.0, &first).is_none());
-    tracker
-        .ingest(2.0, &second)
-        .expect("ordinary position")
-        .aircraft
+pub fn published_aircraft() -> Aircraft {
+    unpack_frame(&PUBLISHED).expect("published").aircraft
 }
 
 pub fn frame_aircraft(frame: &[u8; FRAME_LEN]) -> Aircraft {
@@ -209,10 +193,10 @@ pub fn serve(
     });
 }
 
-pub fn write_pair(sock: &mut std::net::TcpStream) {
-    writeln!(sock, "{}", hex14(&EVEN)).expect("even");
-    writeln!(sock, "{}", hex14(&ODD)).expect("odd");
+pub fn write_line(sock: &mut std::net::TcpStream) {
+    writeln!(sock, "{PUBLISHED_LINE}").expect("line");
 }
+
 pub struct Pty {
     pub master: TTYPort,
     pub slave: TTYPort,
@@ -386,12 +370,6 @@ pub fn spawn_hex_stdin(uart: &str) -> StopSender {
     StopSender(child)
 }
 
-pub fn decoded_7700_aircraft() -> Aircraft {
-    let mut tracker = Tracker::new();
-    assert!(tracker.ingest(1.0, &STATUS).is_none());
-    assert!(tracker.ingest(2.0, &EVEN).is_none());
-    tracker.ingest(3.0, &ODD).expect("position").aircraft
-}
 pub fn wait_csv_rows(path: &Path, n: usize, timeout: Duration) -> Vec<String> {
     let started = Instant::now();
     loop {
@@ -459,6 +437,7 @@ pub fn assert_csv_row(row: &str, fix: &Fix, before: u64, after: u64) {
         "timestamp {timestamp} not in {before}..={after}"
     );
 }
+
 pub fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> std::process::ExitStatus {
     let started = Instant::now();
     loop {
@@ -468,150 +447,8 @@ pub fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> std::pro
         if started.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("stress did not exit after {timeout:?}");
+            panic!("process did not exit after {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-pub const CROSSING: &str = "examples/scenarios/crossing.toml";
-pub const CLIMB: &str = "examples/scenarios/climb.toml";
-pub const GRU_TRACES: &[&str] = &[
-    "examples/traces/trace_full_e4917f.json",
-    "examples/traces/trace_full_e49450.json",
-    "examples/traces/trace_full_e49fb4.json",
-];
-pub const POS_TOL_M: f64 = 10.0;
-
-pub fn run_sim(args: &[&str]) -> (std::process::ExitStatus, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_trck"))
-        .arg("sim")
-        .args(args)
-        .output()
-        .expect("sim");
-    (
-        out.status,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
-pub fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    distance_nm(
-        &Position {
-            latitude: lat1,
-            longitude: lon1,
-        },
-        &Position {
-            latitude: lat2,
-            longitude: lon2,
-        },
-    ) * 1852.0
-}
-
-pub fn parse_truth(text: &str) -> BTreeMap<(i64, u32), (f64, f64, i32)> {
-    let mut rows = BTreeMap::new();
-    let mut reader = csv::Reader::from_reader(text.as_bytes());
-    for result in reader.records() {
-        let cols = result.expect("truth csv");
-        assert_eq!(cols.len(), 5, "{cols:?}");
-        let ts_ms = (cols[0].parse::<f64>().expect("ts") * 1000.0).round() as i64;
-        let icao = u32::from_str_radix(&cols[1], 16).expect("icao");
-        let lat: f64 = cols[2].parse().expect("lat");
-        let lon: f64 = cols[3].parse().expect("lon");
-        let alt: i32 = cols[4].parse().expect("alt");
-        rows.insert((ts_ms, icao), (lat, lon, alt));
-    }
-    rows
-}
-
-pub fn ingest_against_truth(
-    label: &str,
-    frames: &str,
-    truth_text: &str,
-) -> (BTreeMap<u32, f64>, BTreeMap<u32, usize>, bool, bool) {
-    let truth = parse_truth(truth_text);
-    assert!(!truth.is_empty(), "{label} truth empty");
-    let mut tracker = Tracker::new();
-    let mut max_err = BTreeMap::<u32, f64>::new();
-    let mut fixes = BTreeMap::<u32, usize>::new();
-    let mut saw_callsign = false;
-    let mut saw_7700 = false;
-    for line in frames.lines() {
-        let (ts, hex) = line.split_once(',').expect(line);
-        let t: f64 = ts.parse().expect(ts);
-        let frame = parse_hex_frame(hex.as_bytes()).expect(hex);
-        let Some(fix) = tracker.ingest(t, &frame) else {
-            continue;
-        };
-        let icao = fix.aircraft.icao.to_u24();
-        let ts_ms = (t * 1000.0).round() as i64;
-        let &(lat, lon, alt) = truth
-            .get(&(ts_ms, icao))
-            .unwrap_or_else(|| panic!("no truth for {icao:06x} t={t}"));
-        let got_lat = f64::from(fix.aircraft.latitude_e7) / 10_000_000.0;
-        let got_lon = f64::from(fix.aircraft.longitude_e7) / 10_000_000.0;
-        let err = distance_m(lat, lon, got_lat, got_lon);
-        let slot = max_err.entry(icao).or_insert(0.0);
-        if err > *slot {
-            *slot = err;
-        }
-        assert!(
-            err < POS_TOL_M,
-            "{label} icao={icao:06x} t={t} err={err} m truth={lat},{lon} got={got_lat},{got_lon}"
-        );
-        assert_eq!(fix.aircraft.altitude_ft, Some(alt));
-        let callsign_bytes = fix.aircraft.callsign.as_bytes();
-        let callsign = String::from_utf8_lossy(&callsign_bytes);
-        if !callsign.trim().is_empty() {
-            saw_callsign = true;
-        }
-        if fix.aircraft.emergency == Some(EmergencyKind::General) {
-            saw_7700 = true;
-        }
-        *fixes.entry(icao).or_insert(0) += 1;
-    }
-    for icao in truth.keys().map(|(_, icao)| *icao) {
-        assert!(
-            fixes.get(&icao).copied().unwrap_or(0) > 0,
-            "no fixes for {icao:06x}"
-        );
-    }
-    let err_txt: Vec<String> = max_err
-        .iter()
-        .map(|(icao, err)| format!("{icao:06x}={err:.2}"))
-        .collect();
-    let fix_txt: Vec<String> = fixes
-        .iter()
-        .map(|(icao, n)| format!("{icao:06x}={n}"))
-        .collect();
-    eprintln!(
-        "sim {label} max position error m {} fixes={}",
-        err_txt.join(" "),
-        fix_txt.join(" ")
-    );
-    (max_err, fixes, saw_callsign, saw_7700)
-}
-
-pub fn assert_sim_matches_truth(scenario: &str, expect_7700: bool) -> BTreeMap<u32, f64> {
-    let frames_path = unique_path("frames.csv");
-    let truth_path = unique_path("truth.csv");
-    let (status, _, stderr) = run_sim(&[
-        scenario,
-        "--out",
-        frames_path.to_str().expect("utf8"),
-        "--truth",
-        truth_path.to_str().expect("utf8"),
-    ]);
-    assert!(status.success(), "{stderr}");
-    let frames = fs::read_to_string(&frames_path).expect("frames");
-    let truth = fs::read_to_string(&truth_path).expect("truth");
-    let (max_err, _, saw_callsign, saw_7700) = ingest_against_truth(scenario, &frames, &truth);
-    assert!(saw_callsign, "{scenario} no callsign");
-    if expect_7700 {
-        assert!(saw_7700, "{scenario} missing 7700");
-    }
-    let _ = fs::remove_file(&frames_path);
-    let _ = fs::remove_file(&truth_path);
-    max_err
 }

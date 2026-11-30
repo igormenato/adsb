@@ -6,10 +6,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use trck::modes::{EVEN, ODD, hex14};
 use trck::{
-    DEFAULT_PATH, EmergencyKind, FRAME_LEN, Fix, check_positions, crc16_ccitt_false, pack_frame,
-    unpack_frame,
+    DEFAULT_PATH, EmergencyKind, FRAME_LEN, Fix, check_positions, crc16_ccitt_false,
+    fix_from_json_line, pack_frame, unpack_frame,
 };
 
 #[test]
@@ -42,15 +41,23 @@ fn check_positions_match_published_frames() {
     assert_eq!(pack_frame(&general), PUBLISHED_GENERAL);
     assert_eq!(unpack_frame(&PUBLISHED_GENERAL), Some(general));
 }
+
 #[test]
-fn nothing_is_written_until_a_position_solves() {
+fn a_json_line_packs_the_published_frame() {
+    let fix = fix_from_json_line(PUBLISHED_LINE.as_bytes()).expect("line");
+    assert_eq!(pack_frame(&fix), PUBLISHED);
+    assert_eq!(unpack_frame(&PUBLISHED), Some(fix));
+}
+
+#[test]
+fn nothing_is_written_until_a_line_arrives() {
     let (listener, port) = listen();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     serve(listener, move |sock| {
         ready_tx.send(()).expect("ready");
         go_rx.recv().expect("go");
-        write_pair(sock);
+        write_line(sock);
         Session::KeepOpen
     });
     let mut sender = spawn_hex(port);
@@ -61,36 +68,34 @@ fn nothing_is_written_until_a_position_solves() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         buf.lock().expect("lock").is_empty(),
-        "bytes before a pair: {:02x?}",
+        "bytes before a line: {:02x?}",
         buf.lock().expect("lock")
     );
     go_tx.send(()).expect("release");
     let got = wait_len(&buf, FRAME_LEN, Duration::from_secs(2));
-    assert_eq!(got.len(), FRAME_LEN);
-    assert_eq!(
-        frame_aircraft(&got.as_chunks::<FRAME_LEN>().0[0]),
-        decoded_aircraft()
-    );
+    assert_eq!(got, PUBLISHED);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
 #[test]
-fn one_frame_per_solved_position() {
+fn one_frame_per_valid_line_and_none_for_a_bad_line() {
     let (listener, port) = listen();
     serve(listener, |sock| {
-        writeln!(sock, "not hex").expect("junk");
-        writeln!(sock, "{}", hex14(&EVEN)).expect("even");
-        writeln!(sock, "{}", hex14(&ODD)).expect("odd");
+        write!(
+            sock,
+            "not json\n{{\"now\":1}}\n{{\"now\":-1,\"hex\":\"abc123\",\"lat\":1,\"lon\":2}}\n{{\"hex\":\"abc123\",\"lat\":1,\"lon\":2}}\n{{\"now\":1.5,\"hex\":\"abc123\",\"lon\":2}}\n{{\"now\":\"1700000000\",\"hex\":\"abc123\",\"lat\":1,\"lon\":2}}\n{PUBLISHED_LINE}\n{{\"now\":1700000000,\"aircraft\":[]}}\n{SECOND_LINE}\n"
+        )
+        .expect("lines");
         Session::KeepOpen
     });
     let mut sender = spawn_hex(port);
     let buf = collect_stdout(sender.0.stdout.take().unwrap());
-    let expect = decoded_aircraft();
-    let got = wait_len(&buf, FRAME_LEN, Duration::from_secs(2));
-    assert_eq!(got.len(), FRAME_LEN);
-    assert_eq!(frame_aircraft(&got.as_chunks::<FRAME_LEN>().0[0]), expect);
+    let got = wait_len(&buf, FRAME_LEN * 2, Duration::from_secs(2));
+    assert_eq!(got.len(), FRAME_LEN * 2, "got {}", got.len());
+    assert_eq!(&got[..FRAME_LEN], &PUBLISHED);
+    assert_eq!(&got[FRAME_LEN..], &SECOND);
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(buf.lock().expect("lock").len(), FRAME_LEN);
+    assert_eq!(buf.lock().expect("lock").len(), FRAME_LEN * 2);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
@@ -98,36 +103,24 @@ fn one_frame_per_solved_position() {
 fn the_same_icao_is_sent_twice() {
     let (listener, port) = listen();
     serve(listener, |sock| {
-        write_pair(sock);
-        write_pair(sock);
+        write_line(sock);
+        write_line(sock);
         Session::KeepOpen
     });
     let mut sender = spawn_hex(port);
     let buf = collect_stdout(sender.0.stdout.take().unwrap());
-    let expect = decoded_aircraft();
     let got = wait_len(&buf, FRAME_LEN * 2, Duration::from_secs(2));
-    assert!(
-        got.len() >= FRAME_LEN * 2,
-        "short output: {} bytes",
-        got.len()
-    );
-    let frames = got.as_chunks::<FRAME_LEN>().0;
-    assert!(frames.len() >= 2, "frames {}", frames.len());
-    assert_eq!(frame_aircraft(&frames[0]), expect);
-    for frame in frames {
-        assert_eq!(frame_aircraft(frame).icao, expect.icao);
-    }
+    assert_eq!(got, [PUBLISHED, PUBLISHED].concat());
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
 #[test]
-fn a_split_hex_line_is_one_frame() {
+fn a_split_json_line_is_one_frame() {
     let (listener, port) = listen();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let even = hex14(&EVEN);
-    let even = even.as_bytes();
-    let (head, tail) = even.split_at(even.len() / 2);
+    let line = PUBLISHED_LINE.as_bytes();
+    let (head, tail) = line.split_at(line.len() / 2);
     let head = head.to_vec();
     let mut tail = tail.to_vec();
     tail.push(b'\n');
@@ -136,7 +129,6 @@ fn a_split_hex_line_is_one_frame() {
         ready_tx.send(()).expect("ready");
         go_rx.recv().expect("go");
         sock.write_all(&tail).expect("tail");
-        writeln!(sock, "{}", hex14(&ODD)).expect("odd");
         Session::KeepOpen
     });
     let mut sender = spawn_hex(port);
@@ -151,11 +143,7 @@ fn a_split_hex_line_is_one_frame() {
     );
     go_tx.send(()).expect("release");
     let got = wait_len(&buf, FRAME_LEN, Duration::from_secs(2));
-    assert_eq!(got.len(), FRAME_LEN);
-    assert_eq!(
-        frame_aircraft(&got.as_chunks::<FRAME_LEN>().0[0]),
-        decoded_aircraft()
-    );
+    assert_eq!(got, PUBLISHED);
 }
 
 #[test]
@@ -167,7 +155,7 @@ fn a_dead_socket_writes_nothing_until_the_next_position() {
             first = false;
             return Session::CloseAndAccept;
         }
-        write_pair(sock);
+        write_line(sock);
         Session::KeepOpen
     });
     let mut sender = spawn_hex(port);
@@ -179,11 +167,7 @@ fn a_dead_socket_writes_nothing_until_the_next_position() {
         buf.lock().expect("lock")
     );
     let got = wait_len(&buf, FRAME_LEN, Duration::from_secs(4));
-    assert_eq!(got.len(), FRAME_LEN);
-    assert_eq!(
-        frame_aircraft(&got.as_chunks::<FRAME_LEN>().0[0]),
-        decoded_aircraft()
-    );
+    assert_eq!(got, PUBLISHED);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
 
@@ -221,6 +205,7 @@ fn check_and_hex_together_are_an_error() {
     assert!(!status.success(), "{status}");
     assert!(buf.lock().expect("lock").is_empty());
 }
+
 #[test]
 fn check_writes_the_published_frames() {
     let expect = [SECOND, PUBLISHED, CHECK_EMERGENCY].concat();
@@ -231,6 +216,7 @@ fn check_writes_the_published_frames() {
     assert_eq!(&got[..expect.len()], expect.as_slice());
     assert!(sender.0.try_wait().unwrap().is_none());
 }
+
 #[test]
 fn check_writes_csv_rows() {
     let table = table_arg();
@@ -249,11 +235,11 @@ fn check_writes_csv_rows() {
 }
 
 #[test]
-fn hex_writes_csv_when_a_position_solves() {
+fn hex_writes_csv_when_a_line_arrives() {
     let table = table_arg();
     let (listener, port) = listen();
     serve(listener, |sock| {
-        write_pair(sock);
+        write_line(sock);
         Session::KeepOpen
     });
     let before = now_secs();
@@ -262,13 +248,14 @@ fn hex_writes_csv_when_a_position_solves() {
     let rows = wait_csv_rows(&table, 1, Duration::from_secs(2));
     let after = now_secs() + 1;
     let expect = Fix {
-        aircraft: decoded_aircraft(),
+        aircraft: published_aircraft(),
     };
     assert_csv_row(&rows[0], &expect, before, after);
     let got = wait_len(&buf, FRAME_LEN, Duration::from_secs(2));
-    assert_eq!(got.len(), FRAME_LEN);
+    assert_eq!(got, PUBLISHED);
     assert!(sender.0.try_wait().unwrap().is_none());
 }
+
 #[test]
 fn default_table_is_aircraft_csv_in_the_working_directory() {
     let dir = unique_path("cwd");
@@ -289,6 +276,7 @@ fn default_table_is_aircraft_csv_in_the_working_directory() {
     drop(sender);
     let _ = fs::remove_dir_all(&dir);
 }
+
 #[test]
 fn table_flag_overrides_the_path() {
     let dir = unique_path("cwd");
